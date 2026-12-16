@@ -1,0 +1,18 @@
+fake_id_start,fake_id_end,combo,manipulated_modality,real_id_offset,manipulation_style,notes
+0076,0150,audio,audio,-75,TTS re-synthesis of whole audio,74/75 transcripts start with spoken sample ID; 24 add a "breaking news" absurd claim
+0226,0300,audio+text,text,-75,templated sensational sentence prepended,37 "Global blackout as internet infrastructure collapses"; 23 "NASA confirms life on Mars"
+0301,0375,audio+text,audio,-150,TTS re-synthesis of whole audio,75/75 start with spoken sample ID; 34 add a "breaking news" absurd claim
+0451,0525,audio+image,image,-75,image replaced (Gemini),not analyzed (needs images)
+0526,0600,audio+image,audio,-150,TTS re-synthesis of whole audio,75/75 start with spoken sample ID; 49 add a "breaking news" absurd claim
+0676,0750,audio+image+text,text,-75,absurd or fictional entity inserted,e.g. "former reality TV star Donald" (20); "Martian"; "fictional journalist John Doe"
+0751,0825,audio+image+text,image,-150,image replaced (Gemini),row 0751 lost its title and text
+0826,0900,audio+image+text,audio,-225,TTS re-synthesis of whole audio,0/75 spoken ID; 37 add a "breaking news" absurd claim
+0976,1050,text,whole item,,standalone article from another source,no paired real (74/75 similarity < 0.6)
+1126,1200,text+video,whole item,,standalone fake video,no paired real
+1201,1275,text+video,text,-150,single fact swapped in short caption,e.g. Saturday->Sunday; Maldives->Philippines; $9.3->$93; 16 involve numbers
+1351,1425,image+text,text,-75,single value edited in long article,39 involve numbers (e.g. 192%->199%; 53%->80%); 36 word swaps (Iowa->Florida)
+1426,1500,image+text,image,-150,image replaced (Gemini),not analyzed (needs images)
+1576,1650,image+text+video,text (title),-75,title replaced by another real item's title,73 title-only; 2 title+body
+1651,1725,image+text+video,image,-150,image replaced (Gemini),not analyzed (needs images)
+1726,1800,image+text+video,whole item,,standalone fake video,no paired real
+1876,1950,image,image,-75,image replaced (Gemini),not analyzed (needs images)
