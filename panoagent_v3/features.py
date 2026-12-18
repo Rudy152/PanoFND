@@ -33,6 +33,7 @@ def _p(record: dict | None) -> float | None:
 
 def build_features(modalities: tuple[str, ...], single: dict | None, qa: dict,
                    repeats: list[dict] | None = None) -> dict[str, float]:
+    """`repeats` only feeds single_mean_p_fake: the baseline must not change any v3 feature."""
     f = {name: 0.0 for name in ALL_FEATURES}
     for name in ("text", "image", "audio", "video"):
         f[f"has_{name}"] = float(name in modalities)
@@ -61,11 +62,12 @@ def build_features(modalities: tuple[str, ...], single: dict | None, qa: dict,
         f["frac_event_mismatch"] = sum(v == "no" for v in events) / len(events)
 
     answers = qa.get("answers") or {}
-    integrity = [(r.get("result") or {}).get("integrity") for s, r in answers.items() if s in MEDIA and r.get("result")]
+    integrity = [(r.get("result") or {}).get("integrity") for r in (qa.get("integrity") or {}).values()
+                 if r.get("result")]
     if integrity:
         f["any_manipulated"] = float(any(v == "manipulated" for v in integrity))
         f["frac_integrity_uncertain"] = sum(v == "uncertain" for v in integrity) / len(integrity)
-    calls = [single, qa.get("questions"), qa.get("compare"), *answers.values(), *(repeats or [])]
+    calls = [single, qa.get("questions"), qa.get("compare"), *answers.values(), *(qa.get("integrity") or {}).values()]
     f["failed_calls"] = float(sum(1 for c in calls if c and c.get("error")))
     return f
 
@@ -77,9 +79,9 @@ def localise(qa: dict) -> list[dict[str, Any]]:
     reported as a pair. Only a forged source points at a single modality.
     """
     findings: list[dict[str, Any]] = []
-    for source, record in (qa.get("answers") or {}).items():
+    for source, record in (qa.get("integrity") or {}).items():
         result = record.get("result") or {}
-        if source in MEDIA and result.get("integrity") == "manipulated":
+        if result.get("integrity") == "manipulated":
             findings.append({"type": "forged_source", "sources": [source], "cues": result.get("cues") or []})
     outcomes = qa.get("outcomes") or []
     for o in outcomes:
@@ -102,8 +104,15 @@ def localise(qa: dict) -> list[dict[str, Any]]:
     return findings
 
 
-def top_finding(features: dict[str, float], final_model: dict, findings: list[dict]) -> dict | None:
-    """The finding whose features push the scorer hardest towards FAKE (None if nothing does)."""
+def top_finding(features: dict[str, float], final_model: dict, findings: list[dict],
+                tie_break: str = "") -> dict | None:
+    """The finding whose features push the scorer hardest towards FAKE (None if nothing does).
+
+    Several findings of the winning kind are equally responsible for the score: the features count
+    them, they do not rank them. Picking the first would score whichever source the pipeline happens
+    to visit first, so the tie is broken by a hash of the item id instead.
+    """
+    import hashlib
     names = final_model["features"]
     push = {}
     for kind, group in FINDING_FEATURES.items():
@@ -117,7 +126,9 @@ def top_finding(features: dict[str, float], final_model: dict, findings: list[di
     for kind in sorted(push, key=lambda k: -push[k]):
         if push[kind] <= 0:
             break
-        for finding in findings:
-            if finding["type"] == kind:
-                return {**finding, "push": round(push[kind], 3)}
+        matching = [f for f in findings if f["type"] == kind]
+        if matching:
+            seed = int(hashlib.sha256(tie_break.encode("utf-8")).hexdigest(), 16) if tie_break else 0
+            return {**matching[seed % len(matching)], "push": round(push[kind], 3),
+                    "n_of_kind": len(matching)}
     return None

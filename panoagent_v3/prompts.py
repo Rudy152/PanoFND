@@ -16,7 +16,8 @@ by looking ONLY at a different source of the same news item (its image, audio, v
 The analyst will not see the text you see.
 
 Return a JSON object with exactly these keys:
-- "main_claim": one sentence stating the central event or claim of the item.
+- "main_claim": one sentence stating the central event or claim of the item. When a title is present,
+   state the claim the title makes.
 - "questions": array of at most {max_questions} objects, each with keys
    "id" ("q1", "q2", ...),
    "source": "title" or "article" - the written part the fact comes from,
@@ -50,12 +51,12 @@ the news item. Each attachment is preceded by its label, e.g. [NEWS IMAGE 1], [V
 Return a JSON object with exactly these keys, in this order:
 - "main_content": one or two sentences on what this source is about: the event, who is involved, and the
    main statement it makes or shows.
-{integrity_block}- "answers": array with one object per question below, each with keys
+- "answers": array with one object per question below, each with keys
    "id" (the question id),
    "status": {status_rule}
    "answer": what the source states or shows, as a short phrase; empty when not_mentioned,
-   "evidence": the words quoted from the source, or the attachment label and time where it is shown;
-              empty when not_mentioned.
+   "evidence": at most 20 words quoted from the source, or the attachment label and time where it is
+              shown; empty when not_mentioned.
 
 Rules: answer only from this source. Never guess and never use outside knowledge: if the source does not
 state or show the answer, the status is "not_mentioned". A question may presuppose things this source does
@@ -63,11 +64,6 @@ not contain; that is also "not_mentioned".
 
 QUESTIONS:
 {questions}"""
-
-INTEGRITY_BLOCK = """- "integrity": one of "intact", "manipulated", "uncertain": whether this source itself appears
-   generated, edited, spliced or voice-synthesized. Use "uncertain" instead of guessing.
-- "cues": array of at most 3 short strings naming the observations behind the integrity judgement.
-"""
 
 MASKED_STATUS = "\"answered\" or \"not_mentioned\"."
 DIRECT_STATUS = ("\"supported\" (the source states or shows this), \"contradicted\" (the source states or shows "
@@ -134,4 +130,9 @@ for example [NEWS IMAGE 1], [VIDEO FRAME 3 @ 00:42], [NEWS AUDIO PART 1/1] or [V
 AVAILABLE MODALITIES: {modalities}
 State whether the item is real news or fake news.
 Reply with ONLY ONE WORD: TRUE (real) or FALSE (fake).""",
+    """Below is one news item with all of its modalities. Attachments are labelled, for example
+[NEWS IMAGE 1], [VIDEO FRAME 3 @ 00:42], [NEWS AUDIO PART 1/1] or [VIDEO SOUNDTRACK PART 1/1].
+AVAILABLE MODALITIES: {modalities}
+Taking everything into account, is it genuine news or fabricated news?
+Reply with ONLY ONE WORD: TRUE (genuine) or FALSE (fabricated).""",
 )

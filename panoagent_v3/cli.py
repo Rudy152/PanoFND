@@ -8,7 +8,7 @@ Example (tuning items only; the final holdout is refused):
   python -m panoagent_v3.cli pilot --split splits/half_eval_seed42.json --partition train \
       --fake-blocks 1201 1576 0226 0676 1876 --other-reals 100 --output splits/v3_pilot.json
   python -m panoagent_v3.cli extract --dataset <data> --split splits/v3_pilot.json --partition pilot \
-      --repeat-single 4 --output runs/v3_pilot_features.jsonl
+      --repeat-single --output runs/v3_pilot_features.jsonl
   python -m panoagent_v3.cli score --dataset <data> --features runs/v3_pilot_features.jsonl \
       --output-dir runs/v3_pilot_score
 """
@@ -37,7 +37,21 @@ from .features import (INTEGRITY_FEATURES, MODALITY_FEATURES, QA_FEATURES, SINGL
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOCKS = ROOT / "splits" / "manipulation_blocks_20261212.csv"
+HOLDOUT = ROOT / "splits" / "final_holdout_clean_765_20261031.json"
 V3 = "v3: single + masked QA + integrity"
+
+
+def holdout_ids(path: str | Path = HOLDOUT) -> set[str]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    return {str(value) for part in payload["partitions"].values() for value in part}
+
+
+def refuse_holdout(ids: list[str], what: str) -> None:
+    """The 765-item holdout has been reported on; v3 may never touch it, whatever the file is called."""
+    overlap = set(ids) & holdout_ids()
+    if overlap:
+        raise SystemExit(f"{what}: {len(overlap)} of {len(ids)} items are in the final holdout "
+                         f"(e.g. {sorted(overlap)[:5]}); it has been used and is not available to v3")
 
 
 # ---- manipulation blocks ---------------------------------------------------------------------
@@ -58,19 +72,21 @@ def block_of(sample_id: str, blocks: list[dict]) -> dict | None:
 
 
 def truth_sources(block: dict) -> set[str]:
-    """Sources a correct localisation may name for this block (empty: nothing to localise)."""
+    """Sources a correct localisation must name for this block (empty: not scored).
+
+    Only blocks whose altered source is a single medium are scored. A text edit is not scored:
+    every finding except a forged source names a written part by construction, so counting those
+    as hits would make localisation on those blocks true by definition rather than by performance.
+    """
     label = block["manipulated_modality"]
-    if label.startswith("text"):
-        return {"text", "title", "article"}
     return {label} if label in {"image", "audio", "video"} else set()
 
 
 # ---- pilot -----------------------------------------------------------------------------------
 
 def command_pilot(args: argparse.Namespace) -> None:
-    if "final_holdout" in Path(args.split).name:
-        raise SystemExit("the final holdout has been used; pick pilot items from the tuning split")
     allowed = set(load_split(args.split, args.partition))
+    refuse_holdout(sorted(allowed), "pilot")
     blocks = load_blocks(args.blocks)
     wanted = {int(x) for x in args.fake_blocks}
     unknown = wanted - {b["start"] for b in blocks}
@@ -121,11 +137,15 @@ def _slim(record: dict | None) -> dict | None:
             if k in record}
 
 
+def _localisation_scope(blocks: list[dict]) -> str:
+    scored = sorted({b["manipulated_modality"] for b in blocks if truth_sources(b)})
+    return ", ".join(scored)
+
+
 def command_extract(args: argparse.Namespace) -> None:
-    if "final_holdout" in Path(args.split).name:
-        raise SystemExit("the final holdout has been used and v3 is not frozen: run on tuning or new items only")
-    dataset = PanoFNDDataset(args.dataset)
     ids = load_split(args.split, args.partition)
+    refuse_holdout(ids, "extract")
+    dataset = PanoFNDDataset(args.dataset)
     if args.limit:
         ids = ids[: args.limit]
     output = Path(args.output)
@@ -138,7 +158,7 @@ def command_extract(args: argparse.Namespace) -> None:
     samples = [s for s in dataset.iter_ids(ids) if s.id not in done]
     preparer = MediaPreparer(args.media_cache, frame_count=args.frame_count)
     agents = QAAgents(OmniClient(args.model_id), StageCache(Path(args.cache) / args.model_id),
-                      mode=args.mode, max_questions=args.max_questions)
+                      mode=args.mode, max_questions=args.max_questions, integrity=not args.no_integrity)
     lock = threading.Lock()
     print(f"{len(samples)} samples to process ({len(done)} already done), mode={args.mode}", flush=True)
 
@@ -149,18 +169,21 @@ def command_extract(args: argparse.Namespace) -> None:
             item = preparer.prepare(sample)
             single = agents.single_call(item)
             qa = agents.run(item)
-            repeats = agents.repeated_single(item, args.repeat_single) if args.repeat_single else []
-            calls = [single, qa["questions"], qa["compare"], *qa["answers"].values(), *repeats]
+            own = [single, qa["questions"], qa["compare"], *qa["answers"].values(), *qa["integrity"].values()]
+            n_calls = sum(1 for c in own if c and not c.get("skipped"))
+            # the budget-matched baseline gets as many calls as v3 itself used on this item
+            repeats = agents.repeated_single(item, n_calls - 1) if args.repeat_single else []
             row.update({
                 "modalities": list(item.modalities), "media_errors": item.media_errors,
                 "single_call": _slim(single), "single_repeats": [_slim(r) for r in repeats],
                 "qa": {"main_claim": qa["main_claim"], "questions": _slim(qa["questions"]),
                        "answers": {s: _slim(r) for s, r in qa["answers"].items()},
+                       "integrity": {s: _slim(r) for s, r in qa["integrity"].items()},
                        "compare": _slim(qa["compare"]), "outcomes": qa["outcomes"], "same_event": qa["same_event"]},
                 "features": build_features(item.modalities, single, qa, repeats),
                 "findings": localise(qa),
-                "n_calls": sum(1 for c in calls if c and not c.get("skipped")),
-                "usage": _usage(calls),
+                "n_calls": n_calls, "n_baseline_calls": 1 + len(repeats),
+                "usage": _usage(own + repeats),
             })
         except Exception as exc:  # noqa: BLE001 - one bad item must not stop the run
             row["fatal_error"] = f"{type(exc).__name__}: {exc}"[:800]
@@ -253,7 +276,7 @@ def score_rows(rows: list[dict], groups: list[str], blocks: list[dict], with_mod
     # localisation: on fake items v3 calls FAKE, does the finding that drove the score involve the altered source?
     tops = []
     for i, r in enumerate(rows):
-        top = top_finding(r["features"], full["final_model"], r.get("findings") or [])
+        top = top_finding(r["features"], full["final_model"], r.get("findings") or [], r["id"])
         tops.append(top)
         block = block_of(r["id"], blocks) if r["gold"] == "FAKE" else None
         truth = truth_sources(block) if block else set()
@@ -268,7 +291,9 @@ def score_rows(rows: list[dict], groups: list[str], blocks: list[dict], with_mod
             elif truth & set(top["sources"]):
                 entry["located"] += 1
     report["final_model"] = full["final_model"]
-    report["calls_per_item"] = sum(r.get("n_calls", 0) for r in rows) / len(rows) if rows else 0.0
+    n = len(rows) or 1
+    report["calls_per_item"] = {"v3": sum(r.get("n_calls", 0) for r in rows) / n,
+                                "baseline": sum(r.get("n_baseline_calls", 1) for r in rows) / n}
     return {"report": report, "predictions": full["predictions"], "probabilities": full["probabilities"], "tops": tops}
 
 
@@ -289,7 +314,9 @@ def command_score(args: argparse.Namespace) -> None:
                                      "prediction": result["predictions"][i], "p_fake": result["probabilities"][i],
                                      "top_finding": result["tops"][i], "findings": r.get("findings") or []},
                                     ensure_ascii=False) + "\n")
-    print(f"scored {len(rows)} items ({report['n_fatal']} fatal), {report['calls_per_item']:.1f} calls per item")
+    calls = report["calls_per_item"]
+    print(f"scored {len(rows)} items ({report['n_fatal']} fatal); calls per item: "
+          f"v3 {calls['v3']:.1f}, single-call baseline {calls['baseline']:.1f}")
     for name, value in report["systems"].items():
         m, ci = value["overall"], value["balanced_accuracy_ci95"]
         print(f"{name:40} BalAcc {m['balanced_accuracy']:.1%} [{ci[0]:.1%}, {ci[1]:.1%}] "
@@ -304,7 +331,8 @@ def command_score(args: argparse.Namespace) -> None:
                 f, p = value[name]["fake"], value[name]["paired_real"]
                 cells.append(f"{name.split(':')[0]}: {f['correct']}/{f['n']} | {p['correct']}/{p['n']}")
         print(f"  {block:48} " + "   ".join(cells))
-    print("\nlocalisation (fake items v3 detects: does the driving finding involve the altered source?)")
+    print(f"\nlocalisation (only blocks whose altered source is a single medium: "
+          f"{_localisation_scope(load_blocks(args.blocks))}; text edits are not scored)")
     for block, value in report["localisation"].items():
         print(f"  {block:48} located {value['located']}/{value['detected']} detected "
               f"({value['no_finding']} with no finding), {value['fake']} fake")
@@ -333,8 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--mode", choices=("masked", "direct"), default="masked",
                     help="direct = the one ablation: questions state the fact instead of withholding it")
     ex.add_argument("--max-questions", type=int, default=6)
-    ex.add_argument("--repeat-single", type=int, default=0, choices=range(0, 5),
-                    help="extra paraphrased single calls for the matched-budget baseline (0-4)")
+    ex.add_argument("--repeat-single", action="store_true",
+                    help="matched-budget baseline: repeat the single call until it has used as many "
+                         "calls as v3 did on that item (at most 5 in all)")
+    ex.add_argument("--no-integrity", action="store_true",
+                    help="ablation: skip the per-source integrity call")
     ex.add_argument("--frame-count", type=int, default=8)
     ex.add_argument("--workers", type=int, default=4)
     ex.add_argument("--limit", type=int)

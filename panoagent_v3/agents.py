@@ -1,4 +1,8 @@
-"""v3 calls: questions (text only), one answer call per source, one comparison (text only)."""
+"""v3 calls: questions (text only), one answer call per source, one comparison (text only).
+
+Integrity is judged in a separate call per media source (the v2 unimodal prompt, unchanged),
+so that judgement never sees anything derived from the written parts.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +10,7 @@ import json
 from typing import Any
 
 from panoagent.parsing import extract_json_object
-from panoagent_v2.agents import INTEGRITY, EvidenceAgents, StageCache, _fingerprint, p_fake_from_logprobs  # noqa: F401
+from panoagent_v2.agents import EvidenceAgents, StageCache, _fingerprint, p_fake_from_logprobs
 from panoagent_v2.client import build_content
 from panoagent_v2.media import PreparedItem, _budget
 from panoagent_v2.prompts import MODALITY_NAMES
@@ -30,33 +34,41 @@ def _text(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
 
 
+SOURCE_ALIASES = {"title": "title", "headline": "title", "article": "article", "body": "article", "text": "article"}
+
+
 def normalize_questions(data: dict, parts: dict[str, str], max_questions: int) -> dict:
     out = {"main_claim": _text(data.get("main_claim"), 400), "questions": []}
     raw = data.get("questions") if isinstance(data.get("questions"), list) else []
-    fallback = next(iter(parts), "")
     for entry in raw:
         if not isinstance(entry, dict) or len(out["questions"]) >= max_questions:
             continue
         question, answer = _text(entry.get("question"), 300), _text(entry.get("answer"), 160)
         if not question or not answer:
             continue
+        source = SOURCE_ALIASES.get(str(entry.get("source") or "").strip().lower())
+        if len(parts) == 1:
+            source = next(iter(parts))
+        elif source not in parts:
+            continue  # two written parts and no usable origin: asking the article could let it grade itself
         out["questions"].append({
             "id": f"q{len(out['questions']) + 1}",
-            "source": entry.get("source") if entry.get("source") in parts else fallback,
+            "source": source,
             "main": entry.get("main") is True,
             "field": entry.get("field") if entry.get("field") in FIELDS else "event",
             "question": question,
             "answer": answer,
         })
+    # frac_main_unsupported needs a central claim to exist; a title states one by definition
+    if out["questions"] and not any(q["main"] for q in out["questions"]):
+        first = next((q for q in out["questions"] if q["source"] == "title"), out["questions"][0])
+        first["main"] = True
     return out
 
 
-def normalize_answer(data: dict, question_ids: list[str], mode: str, with_integrity: bool) -> dict:
+def normalize_answer(data: dict, question_ids: list[str], mode: str) -> dict:
     allowed = {"answered", "not_mentioned"} if mode == "masked" else {"supported", "contradicted", "not_mentioned"}
     out: dict[str, Any] = {"main_content": _text(data.get("main_content"), 500), "answers": {}}
-    if with_integrity:
-        out["integrity"] = data.get("integrity") if data.get("integrity") in INTEGRITY else "uncertain"
-        out["cues"] = [_text(x, 200) for x in data.get("cues")][:3] if isinstance(data.get("cues"), list) else []
     replies = {}
     for entry in data.get("answers") if isinstance(data.get("answers"), list) else []:
         if isinstance(entry, dict) and entry.get("id") in question_ids:
@@ -90,16 +102,19 @@ class QAAgents(EvidenceAgents):
     """Adds the v3 calls to the v2 agents; `single_call` is inherited unchanged."""
 
     def __init__(self, client, cache: StageCache, mode: str = "masked", max_questions: int = 6,
-                 max_tokens: int = 900):
+                 max_tokens: int = 1500, integrity: bool = True):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}")
         super().__init__(client, cache, max_tokens)
         self.mode = mode
         self.max_questions = max_questions
+        self.integrity = integrity
 
     def _call(self, item: PreparedItem, stage: str, system: str, user: str, media: tuple[str, ...],
-              text_blocks: list[tuple[str, str]], max_tokens: int | None = None) -> dict:
-        max_tokens = max_tokens or self.max_tokens
+              text_blocks: list[tuple[str, str]], required: tuple[str, ...]) -> dict:
+        """One JSON call. `required` are top-level keys the reply must carry: a reply cut off mid-way
+        can still contain a complete inner object, and that must count as a failed call, not as an answer."""
+        max_tokens = self.max_tokens
         extra = {"json": True, "max_tokens": max_tokens, "text_blocks": text_blocks}
         fingerprint = _fingerprint(self.client.model_id, system, user, item, media, extra)
         cached = self.cache.load(item.sample.id, stage, fingerprint)
@@ -111,8 +126,12 @@ class QAAgents(EvidenceAgents):
         try:
             result = self.client.chat(system, build_content(user, sections, text_blocks), max_tokens, json_mode=True)
             record.update({"raw": result.text, "usage": result.usage, "model": result.model,
-                           "request_id": result.request_id, "latency_seconds": result.latency_seconds,
-                           "error": None, "data": extract_json_object(result.text)})
+                           "request_id": result.request_id, "latency_seconds": result.latency_seconds})
+            data = extract_json_object(result.text)
+            missing = [key for key in required if not isinstance(data.get(key), list)]
+            if missing:
+                raise ValueError(f"reply is incomplete or cut off: no {missing} array")
+            record.update({"error": None, "data": data})
         except Exception as exc:  # noqa: BLE001 - recorded; features treat it as missing
             record["error"] = f"{type(exc).__name__}: {exc}"[:800]
         self.cache.save(item.sample.id, stage, record)
@@ -126,7 +145,8 @@ class QAAgents(EvidenceAgents):
             max_questions=self.max_questions,
             style_rule=prompts.MASKED_RULE if self.mode == "masked" else prompts.DIRECT_RULE)
         blocks = [(f"[{name.upper()}]", value) for name, value in parts.items()]
-        record = self._call(item, f"v3_questions_{self.mode}", prompts.QUESTION_SYSTEM, user, (), blocks)
+        record = self._call(item, f"v3_questions_{self.mode}", prompts.QUESTION_SYSTEM, user, (), blocks,
+                            ("questions",))
         if not record.get("error"):
             record["result"] = normalize_questions(record.get("data") or {}, parts, self.max_questions)
         return record
@@ -138,16 +158,15 @@ class QAAgents(EvidenceAgents):
         is_media = source in MEDIA
         user = prompts.ANSWER_USER.format(
             source_name=prompts.SOURCE_NAMES[source],
-            integrity_block=prompts.INTEGRITY_BLOCK if is_media else "",
             status_rule=prompts.MASKED_STATUS if self.mode == "masked" else prompts.DIRECT_STATUS,
             questions=listing)
         media = (source,) if is_media else ()
         blocks = [] if is_media else [("[ARTICLE]", written_parts(item)["article"])]
-        record = self._call(item, f"v3_answer_{self.mode}_{source}", prompts.ANSWER_SYSTEM, user, media, blocks)
+        record = self._call(item, f"v3_answer_{self.mode}_{source}", prompts.ANSWER_SYSTEM, user, media, blocks,
+                            ("answers",))
         record["source"] = source
         if not record.get("error"):
-            record["result"] = normalize_answer(record.get("data") or {}, [q["id"] for q in questions],
-                                                self.mode, with_integrity=is_media)
+            record["result"] = normalize_answer(record.get("data") or {}, [q["id"] for q in questions], self.mode)
         return record
 
     # -- step 4 ---------------------------------------------------------------------------------
@@ -171,7 +190,8 @@ class QAAgents(EvidenceAgents):
             main_claim=main_claim or "(not available)",
             contents=json.dumps(contents, ensure_ascii=False, indent=1) if contents else "(none)",
             answers=json.dumps(entries, ensure_ascii=False, indent=1) if entries else "(none)")
-        record = self._call(item, f"v3_compare_{self.mode}", prompts.COMPARE_SYSTEM, user, (), [])
+        record = self._call(item, f"v3_compare_{self.mode}", prompts.COMPARE_SYSTEM, user, (), [],
+                            ("verdicts", "same_event"))
         if not record.get("error"):
             record["result"] = normalize_compare(record.get("data") or {},
                                                  [(e["id"], e["source"]) for e in entries],
@@ -188,15 +208,15 @@ class QAAgents(EvidenceAgents):
         return sources
 
     def run(self, item: PreparedItem) -> dict:
-        """All v3 calls for one item. Items with nothing to cross-check get an empty record."""
+        """All v3 calls for one item. Items with nothing to cross-check get no question calls."""
         out: dict[str, Any] = {"mode": self.mode, "questions": None, "answers": {}, "compare": None,
-                               "main_claim": "", "outcomes": [], "same_event": {}}
+                               "integrity": {}, "main_claim": "", "outcomes": [], "same_event": {}}
+        media = [name for name in MEDIA if name in item.modalities]
+        if self.integrity:  # the v2 unimodal call: that source alone, no question, nothing from the text
+            for source in media:
+                out["integrity"][source] = self.unimodal(item, source)
         parts = written_parts(item)
-        has_media = any(name in item.modalities for name in MEDIA)
-        if not parts or not (has_media or len(parts) == 2):
-            if has_media:  # media but no written part: integrity only
-                for source in (name for name in MEDIA if name in item.modalities):
-                    out["answers"][source] = self.answer(item, source, [])
+        if not parts or not (media or len(parts) == 2):
             return out
         out["questions"] = self.questions(item)
         qset = (out["questions"].get("result") or {"main_claim": "", "questions": []})
@@ -228,7 +248,7 @@ class QAAgents(EvidenceAgents):
     def repeated_single(self, item: PreparedItem, count: int) -> list[dict]:
         """`count` extra single calls on the same inputs, each with a fixed paraphrase of the v2 prompt."""
         records = []
-        for index in range(min(count, len(prompts.SINGLE_PARAPHRASES))):
+        for index in range(max(0, min(count, len(prompts.SINGLE_PARAPHRASES)))):
             user = prompts.SINGLE_PARAPHRASES[index].format(modalities="+".join(item.modalities))
             record = self._run(item, f"single_repeat_{index}", prompts.SINGLE_SYSTEM, user, item.modalities,
                                None, json_mode=False, logprobs=True, max_tokens=4)
